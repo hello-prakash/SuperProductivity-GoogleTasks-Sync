@@ -58,13 +58,13 @@ window.addEventListener('message', (event) => {
           } else {
             hostLogs.push('PluginAPI is UNDEFINED in host!');
           }
-        } catch (e) { 
-          hostLogs.push('Error fetching SP projects in host: ' + e.message); 
+        } catch (e) {
+          hostLogs.push('Error fetching SP projects in host: ' + e.message);
         }
-        
-        event.source.postMessage({ 
-          type: 'GTASKS_CONFIG_DATA', 
-          config: config, 
+
+        event.source.postMessage({
+          type: 'GTASKS_CONFIG_DATA',
+          config: config,
           spProjects: spProjects,
           hostLogs: hostLogs
         }, '*');
@@ -92,7 +92,7 @@ async function refreshAccessToken() {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: `client_id=${currentConfig.clientId}&client_secret=${currentConfig.clientSecret}&refresh_token=${currentConfig.refreshToken}&grant_type=refresh_token`
     });
-    
+
     const data = await res.json();
     if (data && data.access_token) {
       currentConfig.accessToken = data.access_token;
@@ -113,7 +113,7 @@ const ZW_PREFIX = '\u200D\u200D\u200D';
 const ZW_SUFFIX = '\u200D\u200D\u200D';
 
 function encodeId(idStr) {
-  return Array.from(idStr).map(c => 
+  return Array.from(idStr).map(c =>
     c.charCodeAt(0).toString(2).padStart(8, '0').split('').map(b => b === '1' ? '\u200C' : '\u200B').join('')
   ).join('');
 }
@@ -122,7 +122,7 @@ function decodeId(encodedStr) {
   const binary = Array.from(encodedStr).map(c => c === '\u200C' ? '1' : '0').join('');
   let str = '';
   for (let i = 0; i < binary.length; i += 8) {
-    str += String.fromCharCode(parseInt(binary.slice(i, i+8), 2));
+    str += String.fromCharCode(parseInt(binary.slice(i, i + 8), 2));
   }
   return str;
 }
@@ -136,6 +136,17 @@ function extractId(title) {
   const match = title.match(new RegExp(ZW_PREFIX + '([\\u200B\\u200C]+)' + ZW_SUFFIX));
   if (match) return decodeId(match[1]);
   return null;
+}
+
+function parseIssueId(issueIdStr) {
+  if (!issueIdStr || !issueIdStr.startsWith('gtask_')) return null;
+  const rest = issueIdStr.slice('gtask_'.length);
+  const sepIndex = rest.lastIndexOf('_');
+  if (sepIndex === -1) return null;
+  return {
+    googleListId: rest.slice(0, sepIndex),
+    googleTaskId: rest.slice(sepIndex + 1)
+  };
 }
 
 function getSyncedDates() {
@@ -152,6 +163,46 @@ function saveSyncedDates(dates) {
     localStorage.setItem('google_tasks_synced_dates', JSON.stringify(dates));
   } catch (e) {
     console.error('Failed to save synced dates', e);
+  }
+}
+
+function getSyncedCompleted() {
+  try {
+    const s = localStorage.getItem('google_tasks_synced_completed');
+    return s ? JSON.parse(s) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveSyncedCompleted(state) {
+  try {
+    localStorage.setItem('google_tasks_synced_completed', JSON.stringify(state));
+  } catch (e) {
+    console.error('Failed to save synced completed state', e);
+  }
+}
+
+async function patchGoogleTaskStatus(accessToken, googleListId, googleTaskId, status) {
+  const body = status === 'needsAction'
+    ? { status: 'needsAction', completed: null }
+    : { status: 'completed' };
+
+  const res = await fetch(
+    `https://tasks.googleapis.com/tasks/v1/lists/${googleListId}/tasks/${googleTaskId}`,
+    {
+      method: 'PATCH',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body)
+    }
+  );
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Google Tasks PATCH failed (${res.status}): ${errText}`);
   }
 }
 
@@ -193,10 +244,10 @@ async function runSync() {
       return;
     }
 
-    const config = await getPluginConfig();
-    const accessToken = config.accessToken;
-    
-    const mappings = config.mappings || [];
+    const currentConfig = await getPluginConfig();
+    const accessToken = currentConfig.accessToken;
+
+    const mappings = currentConfig.mappings || [];
     if (mappings.length === 0) {
       return; // No mappings setup
     }
@@ -210,18 +261,22 @@ async function runSync() {
     } catch (e) {
       console.error('Error fetching archived tasks', e);
     }
+
+    const archivedIdSet = new Set((archivedTasks || []).map(a => a.id));
     const allSpTasks = [...(spTasks || []), ...(archivedTasks || [])];
+    const syncedCompleted = getSyncedCompleted();
+
     let importedCount = 0;
     let completedCount = 0;
-    
+
     for (const mapping of mappings) {
       if (!mapping.googleListId || !mapping.spProjectId) continue;
 
       let items = [];
       let pageToken = '';
-      
+
       do {
-        const url = `https://tasks.googleapis.com/tasks/v1/lists/${mapping.googleListId}/tasks?showCompleted=false${pageToken ? '&pageToken=' + pageToken : ''}`;
+        const url = `https://tasks.googleapis.com/tasks/v1/lists/${mapping.googleListId}/tasks?showCompleted=true&showHidden=true&maxResults=100${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`;
         const res = await fetch(url, {
           method: 'GET',
           headers: { 'Authorization': `Bearer ${accessToken}` }
@@ -236,10 +291,11 @@ async function runSync() {
 
       // Index existing SP tasks by their Google Task ID for quick parent lookups
       const googleIdToSpTask = new Map();
+      const listPrefix = `gtask_${mapping.googleListId}_`;
       for (const t of allSpTasks) {
         const tIssueId = t.issueId || extractId(t.title);
-        if (tIssueId && tIssueId.startsWith(`gtask_${mapping.googleListId}_`)) {
-          const gId = tIssueId.replace(`gtask_${mapping.googleListId}_`, '');
+        if (tIssueId && tIssueId.startsWith(listPrefix)) {
+          const gId = tIssueId.slice(listPrefix.length);
           googleIdToSpTask.set(gId, t);
         }
       }
@@ -247,10 +303,12 @@ async function runSync() {
       // Helper to process an individual item (used in Pass 1 for parents and Pass 2 for subtasks)
       const processTaskItem = async (item, parentSpTask = null) => {
         const issueIdStr = `gtask_${mapping.googleListId}_${item.id}`;
-        const matchingTask = allSpTasks.find(t => 
-           (t.issueId === issueIdStr) || 
-           (extractId(t.title) === issueIdStr)
+        const matchingTask = allSpTasks.find(t =>
+          (t.issueId === issueIdStr) ||
+          (extractId(t.title) === issueIdStr)
         );
+
+        const gIsCompleted = item.status === 'completed' || Boolean(item.completed);
 
         if (matchingTask) {
           // Retroactive subtask linking: If item has a parent in Google Tasks but was previously imported as a root task in SP
@@ -269,32 +327,60 @@ async function runSync() {
             }
           }
 
-          // If task is completed or archived in SP (e.g. from mobile), complete in Google Tasks
-          const isTaskCompletedInSp = matchingTask.isDone || (archivedTasks && archivedTasks.some(a => a.id === matchingTask.id));
-          if (isTaskCompletedInSp) {
+          const spIsCompleted = Boolean(matchingTask.isDone) || archivedIdSet.has(matchingTask.id);
+          const prevState = syncedCompleted[issueIdStr];
+
+          // Case 1: SP is completed, Google is not -> mark completed in Google
+          if (spIsCompleted && !gIsCompleted) {
             try {
-              await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${mapping.googleListId}/tasks/${item.id}`, {
-                method: 'PATCH',
-                headers: {
-                  'Authorization': `Bearer ${accessToken}`,
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ status: 'completed' })
-              });
+              await patchGoogleTaskStatus(accessToken, mapping.googleListId, item.id, 'completed');
+              item.status = 'completed';
+              syncedCompleted[issueIdStr] = 'completed';
               completedCount++;
             } catch (err) {
               console.error('Failed to complete task in Google Tasks', err);
             }
-          } else if (config.dateSyncField !== 'none') {
-            const targetDateField = config.dateSyncField || 'dueDay';
+          }
+          // Case 2: SP is NOT completed, Google IS completed
+          else if (!spIsCompleted && gIsCompleted) {
+            if (prevState === 'completed') {
+              // Was previously completed, then undone in SP -> re-open in Google Tasks
+              try {
+                await patchGoogleTaskStatus(accessToken, mapping.googleListId, item.id, 'needsAction');
+                item.status = 'needsAction';
+                delete item.completed;
+                syncedCompleted[issueIdStr] = 'needsAction';
+              } catch (err) {
+                console.error('Failed to re-open task in Google Tasks', err);
+              }
+            } else {
+              // Newly completed in Google Tasks -> mark complete in SP
+              try {
+                await PluginAPI.updateTask(matchingTask.id, { isDone: true });
+                matchingTask.isDone = true;
+                syncedCompleted[issueIdStr] = 'completed';
+                PluginAPI.showSnack({ msg: 'Task completed via Google Tasks sync', type: 'SUCCESS' });
+                completedCount++;
+              } catch (err) {
+                console.error('Failed to mark task done in SP', err);
+              }
+            }
+          }
+          // Case 3: Both sides match
+          else {
+            syncedCompleted[issueIdStr] = spIsCompleted ? 'completed' : 'needsAction';
+          }
+
+          // Date sync when active on both sides
+          if (!spIsCompleted && !gIsCompleted && currentConfig.dateSyncField !== 'none') {
+            const targetDateField = currentConfig.dateSyncField || 'dueDay';
             const currentSpDate = getSpDate(matchingTask, targetDateField);
             const gDate = item.due ? item.due.substring(0, 10) : null;
             const syncedDates = getSyncedDates();
             const lastSynced = syncedDates[issueIdStr];
 
             if (currentSpDate && lastSynced && currentSpDate !== lastSynced) {
-              // User changed the date in Super Productivity!
-              // SP date wins -> update Google Tasks!
+              // User changed the date in Super Productivity -> SP date wins
               try {
                 await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${mapping.googleListId}/tasks/${item.id}`, {
                   method: 'PATCH',
@@ -310,7 +396,7 @@ async function runSync() {
                 console.error('Failed to update due date in Google Tasks', err);
               }
             } else if (gDate && gDate !== lastSynced && gDate !== currentSpDate) {
-              // Date was updated in Google Tasks -> update Super Productivity!
+              // Date was updated in Google Tasks -> update Super Productivity
               const adjustedDue = item.due.replace('T00:00:00.000Z', 'T12:00:00.000Z').replace('T00:00:00Z', 'T12:00:00Z');
               const timestamp = new Date(adjustedDue).getTime();
               const updates = {};
@@ -329,7 +415,7 @@ async function runSync() {
               syncedDates[issueIdStr] = gDate;
               saveSyncedDates(syncedDates);
             } else if (!lastSynced && currentSpDate && gDate && currentSpDate !== gDate) {
-              // Existing task conflict on first run after upgrade -> SP date wins!
+              // Existing task conflict on first run after upgrade -> SP date wins
               try {
                 await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${mapping.googleListId}/tasks/${item.id}`, {
                   method: 'PATCH',
@@ -353,19 +439,24 @@ async function runSync() {
             }
           }
 
-          // Register in index if not already present
           if (!googleIdToSpTask.has(item.id)) {
             googleIdToSpTask.set(item.id, matchingTask);
           }
         } else {
+          // Skip importing already-completed tasks from Google Tasks
+          if (gIsCompleted) {
+            syncedCompleted[issueIdStr] = 'completed';
+            return;
+          }
+
           // New task from Google Tasks
           let taskNotes = item.notes || '';
-          
+
           if (item.links && item.links.length > 0) {
-            if (taskNotes.trim().length > 0) taskNotes += '\\n\\n';
-            taskNotes += '--- Links ---\\n';
+            if (taskNotes.trim().length > 0) taskNotes += '\n\n';
+            taskNotes += '--- Links ---\n';
             item.links.forEach(link => {
-              taskNotes += `- [${link.description || link.type}](${link.link})\\n`;
+              taskNotes += `- [${link.description || link.type}](${link.link})\n`;
             });
           }
 
@@ -379,7 +470,7 @@ async function runSync() {
             taskPayload.parentId = parentSpTask.id;
           }
 
-          const targetDateField = config.dateSyncField || 'dueDay';
+          const targetDateField = currentConfig.dateSyncField || 'dueDay';
           let dateStr = null;
           let timestamp = null;
 
@@ -387,7 +478,7 @@ async function runSync() {
             dateStr = item.due.substring(0, 10);
             const adjustedDue = item.due.replace('T00:00:00.000Z', 'T12:00:00.000Z').replace('T00:00:00Z', 'T12:00:00Z');
             timestamp = new Date(adjustedDue).getTime();
-          } else if (config.defaultToToday) {
+          } else if (currentConfig.defaultToToday) {
             const now = new Date();
             const year = now.getFullYear();
             const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -416,8 +507,8 @@ async function runSync() {
           let createdTaskId = (typeof res === 'string') ? res : (res && res.id ? res.id : null);
           if (!createdTaskId) {
             const freshTasks = await PluginAPI.getTasks();
-            const createdTask = freshTasks.find(t => 
-              (t.issueId === issueIdStr) || 
+            const createdTask = freshTasks.find(t =>
+              (t.issueId === issueIdStr) ||
               (extractId(t.title) === issueIdStr)
             );
             if (createdTask) createdTaskId = createdTask.id;
@@ -426,6 +517,8 @@ async function runSync() {
           if (taskPayload.deadlineDay && createdTaskId) {
             await PluginAPI.updateTask(createdTaskId, { deadlineDay: taskPayload.deadlineDay });
           }
+
+          syncedCompleted[issueIdStr] = 'needsAction';
 
           const newTaskRecord = {
             id: createdTaskId || ('new_' + Date.now()),
@@ -438,7 +531,6 @@ async function runSync() {
             isDone: false
           };
 
-          // Register in allSpTasks and googleIdToSpTask
           allSpTasks.push(newTaskRecord);
           googleIdToSpTask.set(item.id, newTaskRecord);
 
@@ -463,8 +555,8 @@ async function runSync() {
         let parentSpTask = googleIdToSpTask.get(item.parent);
         if (!parentSpTask) {
           const parentIssueId = `gtask_${mapping.googleListId}_${item.parent}`;
-          parentSpTask = allSpTasks.find(t => 
-            (t.issueId === parentIssueId) || 
+          parentSpTask = allSpTasks.find(t =>
+            (t.issueId === parentIssueId) ||
             (extractId(t.title) === parentIssueId)
           );
           if (parentSpTask) {
@@ -474,36 +566,48 @@ async function runSync() {
         await processTaskItem(item, parentSpTask || null);
       }
 
-      // 2. Mark tasks complete in SP if they were completed in Google Tasks
+      // Reconcile active SP tasks against Google Tasks items
       for (const t of spTasks) {
         if (t.isDone) continue;
-        
-        const tIssueId = extractId(t.title);
-        if (tIssueId && tIssueId.startsWith(`gtask_${mapping.googleListId}_`)) {
-          const stillActive = items.find(item => `gtask_${mapping.googleListId}_${item.id}` === tIssueId);
-          if (!stillActive) {
-            await PluginAPI.updateTask(t.id, { isDone: true });
-            PluginAPI.showSnack({ msg: `Task completed via Google Tasks sync`, type: 'SUCCESS' });
-            completedCount++;
+
+        const tIssueId = t.issueId || extractId(t.title);
+        if (tIssueId && tIssueId.startsWith(listPrefix)) {
+          const matchedItem = items.find(item => `gtask_${mapping.googleListId}_${item.id}` === tIssueId);
+          if (!matchedItem) continue;
+
+          if (matchedItem.status === 'completed' || Boolean(matchedItem.completed)) {
+            if (syncedCompleted[tIssueId] === 'completed') {
+              const parsed = parseIssueId(tIssueId);
+              if (parsed) {
+                await patchGoogleTaskStatus(accessToken, parsed.googleListId, parsed.googleTaskId, 'needsAction');
+                syncedCompleted[tIssueId] = 'needsAction';
+              }
+            } else {
+              await PluginAPI.updateTask(t.id, { isDone: true });
+              syncedCompleted[tIssueId] = 'completed';
+              PluginAPI.showSnack({ msg: 'Task completed via Google Tasks sync', type: 'SUCCESS' });
+              completedCount++;
+            }
           }
         }
       }
     }
-    
-    localStorage.setItem('google_tasks_sync_config', JSON.stringify(config));
+
+    saveSyncedCompleted(syncedCompleted);
+    localStorage.setItem('google_tasks_sync_config', JSON.stringify(currentConfig));
 
     if (iframeSource) {
-      iframeSource.postMessage({ 
-        type: 'GTASKS_SYNC_RESULT', 
-        message: `Sync complete: ${importedCount} tasks imported, ${completedCount} marked complete.` 
+      iframeSource.postMessage({
+        type: 'GTASKS_SYNC_RESULT',
+        message: `Sync complete: ${importedCount} tasks imported, ${completedCount} marked complete.`
       }, iframeOrigin);
     }
   } catch (e) {
     console.error('Error during background Google Tasks sync', e);
     if (iframeSource) {
-      iframeSource.postMessage({ 
-        type: 'GTASKS_SYNC_RESULT', 
-        message: `Sync failed: ${e.message}` 
+      iframeSource.postMessage({
+        type: 'GTASKS_SYNC_RESULT',
+        message: `Sync failed: ${e.message}`
       }, iframeOrigin);
     }
   } finally {
@@ -519,23 +623,16 @@ PluginAPI.registerHook(PluginAPI.Hooks.TASK_COMPLETE, async (payload) => {
   const task = payload.task;
   if (!task) return;
 
-  let issueIdStr = extractId(task.title);
+  const issueIdStr = task.issueId || extractId(task.title);
+  const parsed = parseIssueId(issueIdStr);
 
-  if (issueIdStr && issueIdStr.startsWith('gtask_')) {
-    const parts = issueIdStr.split('_');
-    const googleListId = parts[1];
-    const googleTaskId = parts[2];
-
+  if (parsed) {
     try {
       const currentConfig = await getPluginConfig();
-      await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${googleListId}/tasks/${googleTaskId}`, {
-        method: 'PATCH',
-        headers: {
-          'Authorization': `Bearer ${currentConfig.accessToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ status: 'completed' })
-      });
+      await patchGoogleTaskStatus(currentConfig.accessToken, parsed.googleListId, parsed.googleTaskId, 'completed');
+      const syncedCompleted = getSyncedCompleted();
+      syncedCompleted[issueIdStr] = 'completed';
+      saveSyncedCompleted(syncedCompleted);
       PluginAPI.showSnack({ msg: 'Google Task marked completed!', type: 'SUCCESS' });
     } catch (e) {
       console.error('Failed to update Google Task', e);
